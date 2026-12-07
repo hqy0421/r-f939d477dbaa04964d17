@@ -72,8 +72,32 @@ def anchor_table(project, key, weight):
     except Unavailable as error:
         resolved = {}
         reason = str(error)
+
+    def link_status(anchor_name):
+        """Name the missing glyph, contour or node behind one broken anchor binding."""
+        for label in project.masters:
+            link = glyph.masters[label].anchor_links.get(anchor_name)
+            if link is None:
+                continue
+            if link.glyph is not None:
+                source_glyph = project.glyphs.get(link.glyph)
+                if source_glyph is None:
+                    return f"{label}: linked glyph {link.glyph} missing"
+                draft = source_glyph.masters[label]
+                where = f"{link.glyph}/"
+            else:
+                draft, where = glyph.masters[label], ""
+            contour = next((ring for ring in draft.contours if ring.key == link.contour), None)
+            if contour is None:
+                return f"{label}: linked contour {where}{link.contour} missing"
+            if not any(node.key == link.node for node in contour.nodes):
+                return f"{label}: linked node {link.node} on {where}{link.contour} missing"
+        return ""
+
     entries = []
     for point in dict.fromkeys([*a, *b]):
+        missing = link_status(point)
+        status = missing or (reason if point not in resolved else "")
         entries.append({"anchor": point, "a": a.get(point), "b": b.get(point),
-                        "actual": resolved.get(point), "status": reason if point not in resolved else ""})
+                        "actual": resolved.get(point), "status": status})
     return entries

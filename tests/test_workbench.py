@@ -8,6 +8,7 @@ from xml.etree import ElementTree as ET
 from glyphsplice import audit, export, model
 from glyphsplice.geometry import Contour, filled_strips, svg_path
 from glyphsplice.instance import Instance, Unavailable
+from glyphsplice.inspection import components
 from glyphsplice.proof import layout
 
 SVG = {"s": "http://www.w3.org/2000/svg"}
@@ -31,10 +32,18 @@ class WorkbenchTests(unittest.TestCase):
         contours = instance.resolve("Aacute").contours
         self.assertEqual(3, len(contours))
         self.assertEqual((322, 783), contours[-1].nodes[0].point)
-        self.project.glyphs["Aacute"].masters["Light"].anchors["top"] = (329, 766)
+        # The accent's top anchor is bound to node body/p2 of its component source A.
+        # Moving that node carries the anchor, and therefore the accent, with it.
+        a_light = self.project.glyphs["A"].masters["Light"]
+        body = next(c for c in a_light.contours if c.key == "body")
+        a_light.contours = [
+            Contour(body.key, tuple(replace(n, point=(n.point[0] + 20, n.point[1] + 20))
+                                    if n.key == "p2" else n for n in body.nodes))
+            if c.key == "body" else c for c in a_light.contours]
         after = Instance(self.project, .5).resolve("Aacute")
         self.assertEqual((332, 793), after.contours[-1].nodes[0].point)
-        self.assertEqual(contours[0], after.contours[0])
+        # Only the bound node's region moves; an untouched node on the body stays put.
+        self.assertEqual(contours[0].nodes[0], after.contours[0].nodes[0])
 
     def test_topology_issue_and_independent_endpoint(self):
         q = self.project.glyphs["Q"]
@@ -106,3 +115,93 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual((a.nodes[0].outgoing[0] + b.nodes[0].outgoing[0]) / 2, node.outgoing[0])
         changed = replace(a.nodes[0], outgoing=(0, 0))
         self.assertNotEqual(svg_path((a,)), svg_path((Contour(a.key, (changed,) + a.nodes[1:]),)))
+
+    def test_top_anchor_follows_its_bound_node_with_the_retained_offset(self):
+        glyph = self.project.glyphs["A"]
+        light = glyph.masters["Light"]
+        link = light.anchor_links["top"]
+        self.assertEqual(("body", "p2"), (link.contour, link.node))
+        self.assertEqual((64.0, 36.0), link.offset)
+        body = next(c for c in light.contours if c.key == "body")
+        light.contours = [
+            Contour(body.key, tuple(replace(n, point=(n.point[0] + 50, n.point[1] - 10))
+                                    if n.key == "p2" else n for n in body.nodes))
+            if c.key == "body" else c for c in light.contours]
+        top = Instance(self.project, 0).resolve("A").anchors["top"]
+        self.assertEqual((359.0, 736.0), top)
+        # The same binding drives the interpolated master by blending both ends.
+        half = Instance(self.project, .5).resolve("A").anchors["top"]
+        self.assertEqual(((359.0 + 329.0) / 2, (736.0 + 760.0) / 2), half)
+
+    def test_accent_tracks_a_component_source_node_through_its_anchor_binding(self):
+        link = self.project.glyphs["Aacute"].masters["Light"].anchor_links["top"]
+        self.assertEqual("A", link.glyph)
+        light = self.project.glyphs["A"].masters["Light"]
+        body = next(c for c in light.contours if c.key == "body")
+        light.contours = [
+            Contour(body.key, tuple(replace(n, point=(n.point[0], n.point[1] + 20))
+                                    if n.key == "p2" else n for n in body.nodes))
+            if c.key == "body" else c for c in light.contours]
+        accent = Instance(self.project, 0).resolve("Aacute").contours[-1]
+        # The owner top anchor rises by 20; the mark keeps its own 30-unit rise.
+        self.assertEqual(796, accent.nodes[0].point[1])
+
+    def test_rotating_contour_start_keeps_the_binding_on_the_same_named_node(self):
+        light = self.project.glyphs["A"].masters["Light"]
+        ring = next(c for c in light.contours if c.key == "body")
+        start = next(j for j, n in enumerate(ring.nodes) if n.key == "p2")
+        light.contours = [Contour(ring.key, ring.nodes[start:] + ring.nodes[:start])
+                          if c.key == "body" else c for c in light.contours]
+        top = Instance(self.project, 0).resolve("A").anchors["top"]
+        self.assertEqual((309.0, 746.0), top)
+        self.assertFalse(any(i.code == "ANCHOR_LINK" for i in audit.inspect(self.project)))
+
+    def test_missing_binding_source_names_the_anchor_and_source_but_neighbours_still_set(self):
+        light = self.project.glyphs["A"].masters["Light"]
+        ring = next(c for c in light.contours if c.key == "body")
+        light.contours = [Contour(ring.key, tuple(n for n in ring.nodes if n.key != "p2"))
+                          if c.key == "body" else c for c in light.contours]
+        issues = [i for i in audit.inspect(self.project)
+                  if i.glyph == "A" and i.master == "Light" and i.code == "ANCHOR_LINK"]
+        self.assertEqual(1, len(issues))
+        self.assertIn("top", issues[0].detail)
+        self.assertIn("p2", issues[0].detail)
+        with self.assertRaisesRegex(Unavailable, r"top.*p2.*body"):
+            Instance(self.project, 0).resolve("A")
+        proof = layout(Instance(self.project, 0), "AVÁ")
+        self.assertIn("p2", proof.placements[0].problem)
+        self.assertIsNotNone(proof.placements[1].shape)
+        rows = {r["anchor"]: r["status"]
+                for r in components.anchor_table(self.project, "A", 0)}
+        self.assertIn("p2", rows["top"])
+
+    def test_unbound_anchor_remains_a_free_coordinate_and_old_projects_load(self):
+        light = self.project.glyphs["A"].masters["Light"]
+        self.assertNotIn("base", light.anchor_links)
+        light.anchors["base"] = (12.0, 4.0)
+        self.assertEqual((12.0, 4.0), Instance(self.project, 0).resolve("A").anchors["base"])
+        raw = self.project.to_data()
+        for glyph in raw["glyphs"]:
+            for master in glyph["masters"].values():
+                master.pop("anchor_links")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            reloaded = model.load(path)
+            self.assertEqual({}, reloaded.glyphs["A"].masters["Light"].anchor_links)
+            self.assertEqual((12.0, 4.0), reloaded.glyphs["A"].masters["Light"].anchors["base"])
+
+    def test_link_to_unknown_glyph_is_rejected_and_mismatched_bindings_are_flagged(self):
+        raw = self.project.to_data()
+        for glyph in raw["glyphs"]:
+            if glyph["key"] == "A":
+                glyph["masters"]["Light"]["anchor_links"][0]["glyph"] = "NoSuch"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "bad-link.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unknown glyph NoSuch"):
+                model.load(path)
+        heavy = self.project.glyphs["A"].masters["Heavy"]
+        heavy.anchor_links["top"] = model.AnchorLink("body", "p3", heavy.anchor_links["top"].offset)
+        self.assertTrue(any(i.code == "ANCHOR_LINK_SET" and i.glyph == "A"
+                            for i in audit.inspect(self.project)))

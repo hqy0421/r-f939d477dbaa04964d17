@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from math import ceil
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from glyphsplice.inspection import audit
 from glyphsplice.proofing import vector as export
@@ -110,7 +110,8 @@ class Studio:
         self.tabs = ttk.Notebook(edit)
         self.tabs.pack(fill="x")
         metrics = ttk.Frame(self.tabs, padding=6)
-        anchors = ttk.Frame(self.tabs, padding=6)
+        self.anchors_tab = ttk.Frame(self.tabs, padding=6)
+        anchors = self.anchors_tab
         self.components_tab = ttk.Frame(self.tabs, padding=6)
         components = self.components_tab
         self.tabs.add(metrics, text="Metrics")
@@ -127,6 +128,12 @@ class Studio:
         self._field(anchors, 2, "Y", self.anchor_y)
         ttk.Button(anchors, text="Apply anchor", command=self.apply_anchor).grid(row=1, column=2, padx=6)
         ttk.Button(anchors, text="Delete anchor", command=self.delete_anchor).grid(row=2, column=2, padx=6)
+        ttk.Button(anchors, text="Bind to selected node", command=self.bind_anchor).grid(row=3, column=2, padx=6)
+        ttk.Button(anchors, text="Unbind anchor", command=self.unbind_anchor).grid(row=4, column=2, padx=6)
+        ttk.Button(anchors, text="Bind to component source…",
+                   command=self.bind_component_source).grid(row=5, column=2, padx=6)
+        self.anchor_link = ttk.Label(anchors, text="")
+        self.anchor_link.grid(row=3, column=0, columnspan=2, sticky="w", pady=2)
         self.component_box = self._field(components, 0, "Component ID", self.component,
                                          self.read_component, editable=True)
         self.child_box = self._field(components, 1, "Source glyph", self.child, lambda: None)
@@ -244,13 +251,27 @@ class Studio:
         self.read_component()
 
     def read_anchor(self):
-        if self.anchor.get() in self.draft.anchors:
-            x, y = self.draft.anchors[self.anchor.get()]
+        key = self.anchor.get()
+        if key in self.draft.anchors:
+            x, y = self.draft.anchors[key]
             self.anchor_x.set(f"{x:g}")
             self.anchor_y.set(f"{y:g}")
         else:
             self.anchor_x.set("")
             self.anchor_y.set("")
+        link = self.draft.anchor_links.get(key)
+        if link is None or key not in self.draft.anchors:
+            self.anchor_link.configure(text="")
+        elif self._linked_node_point(link) is None:
+            origin = f"{link.glyph}/" if link.glyph else ""
+            self.anchor_link.configure(
+                text=f"Linked to {origin}{link.contour}/{link.node} · source missing", foreground=ALERT)
+        else:
+            origin = f"{link.glyph}/" if link.glyph else ""
+            self.anchor_link.configure(
+                text=f"Linked to {origin}{link.contour}/{link.node} · "
+                     f"offset ({link.offset[0]:g}, {link.offset[1]:g})",
+                foreground=TEAL)
 
     def read_component(self):
         item = next((c for c in self.draft.components if c.key == self.component.get()), None)
@@ -292,11 +313,24 @@ class Studio:
     def apply_anchor(self):
         try:
             key = model.name(self.anchor.get())
-            point = model.point([float(self.anchor_x.get()), float(self.anchor_y.get())])
+            target = model.point([float(self.anchor_x.get()), float(self.anchor_y.get())])
         except ValueError as error:
             self.status.set(str(error))
             return
-        self.draft.anchors[key] = point
+        link = self.draft.anchor_links.get(key)
+        if link is not None:
+            source = self._linked_node_point(link)
+            if source is None:
+                origin = f"{link.glyph}/" if link.glyph else ""
+                self.status.set(
+                    f"Cannot move linked anchor: source {origin}{link.contour}/{link.node} is missing.")
+                return
+            # Keep the binding live: the typed position becomes node point plus a
+            # recomputed offset, so the anchor still follows future node moves.
+            link = model.AnchorLink(link.contour, link.node,
+                                    model.point(list(sub(target, source))), link.glyph)
+            self.draft.anchor_links[key] = link
+        self.draft.anchors[key] = target
         self.refresh_names()
         self.changed(f"Updated anchor {key}")
 
@@ -304,10 +338,73 @@ class Studio:
         key = self.anchor.get()
         if key in self.draft.anchors:
             del self.draft.anchors[key]
+            self.draft.anchor_links.pop(key, None)
             if self.point == ("anchor", key, ""):
                 self.point = None
             self.refresh_names()
             self.changed(f"Deleted anchor {key}")
+
+    def bind_anchor(self):
+        if self.point is None or self.point[0] == "anchor":
+            self.status.set("Select a contour node first, then choose the anchor to bind.")
+            return
+        key = self.anchor.get()
+        if key not in self.draft.anchors:
+            self.status.set("Apply an anchor before binding it to a node.")
+            return
+        _, i, j = self.point
+        contour = self.draft.contours[i]
+        node = contour.nodes[j]
+        # The offset currently separating the anchor from the node is the
+        # per-master distance the user wants retained on every later node move.
+        offset = model.point(list(sub(self.draft.anchors[key], node.point)))
+        self.draft.anchor_links[key] = model.AnchorLink(contour.key, node.key, offset)
+        self.read_anchor()
+        self.changed(f"Bound anchor {key} to {contour.key}/{node.key}")
+
+    def unbind_anchor(self):
+        key = self.anchor.get()
+        if self.draft.anchor_links.pop(key, None) is not None:
+            self.read_anchor()
+            self.changed(f"Unbound anchor {key}")
+        else:
+            self.status.set(f"Anchor {key} has no node binding.")
+
+    def bind_component_source(self):
+        """Bind the current anchor to a named node on one of this glyph's sources."""
+        key = self.anchor.get()
+        if key not in self.draft.anchors:
+            self.status.set("Apply an anchor before binding it to a node.")
+            return
+        sources = {edge.glyph for edge in self.draft.components
+                   if edge.glyph in self.project.glyphs}
+        if not sources:
+            self.status.set("This glyph has no component source to bind to.")
+            return
+        source_key = simpledialog.askstring(
+            "Component source", "Source glyph:", initialvalue=next(iter(sources)),
+            parent=self.root)
+        if not source_key or source_key not in sources:
+            self.status.set("Choose one of this glyph's component sources.")
+            return
+        source_draft = self.project.glyphs[source_key].masters[self.master_key.get()]
+        choices = [f"{ring.key}/{node.key}" for ring in source_draft.contours for node in ring.nodes]
+        if not choices:
+            self.status.set(f"{source_key} has no outline nodes on this master.")
+            return
+        choice = simpledialog.askstring(
+            "Source node", "Contour/node:", initialvalue=choices[0],
+            parent=self.root)
+        if not choice or choice not in choices:
+            self.status.set("Choose a contour/node pair from the source glyph.")
+            return
+        contour_key, node_key = choice.split("/", 1)
+        node = next(item for ring in source_draft.contours if ring.key == contour_key
+                    for item in ring.nodes if item.key == node_key)
+        offset = model.point(list(sub(self.draft.anchors[key], node.point)))
+        self.draft.anchor_links[key] = model.AnchorLink(contour_key, node_key, offset, source_key)
+        self.read_anchor()
+        self.changed(f"Bound anchor {key} to {source_key}/{contour_key}/{node_key}")
 
     def apply_component(self):
         try:
@@ -375,6 +472,10 @@ class Studio:
         self.master_key.set(issue.master or self.project.masters[1])
         self.select_glyph()
         self.status.set(issue.detail)
+        if issue.code == "ANCHOR_LINK":
+            self.anchor.set(issue.item)
+            self.read_anchor()
+            self.tabs.select(self.anchors_tab)
         for i, contour in enumerate(self.draft.contours):
             if contour.key == issue.item:
                 self.point = ("node", i, 0)
@@ -437,10 +538,44 @@ class Studio:
                         self.handles[(side, i, j)] = display
         for key, location in self.draft.anchors.items():
             x, y = screen(location)
+            link = self.draft.anchor_links.get(key)
+            color, reason = self._link_state(link)
+            if link is not None and color == TEAL:
+                node_point = self._linked_node_point(link)
+                if node_point is not None:
+                    nx, ny = screen(node_point)
+                    canvas.create_line(nx, ny, x, y, fill=TEAL, dash=(2, 3))
             canvas.create_polygon(x, y-6, x+6, y, x, y+6, x-6, y,
-                                  fill="#bd782f", outline=PAPER)
+                                  fill=color, outline=PAPER)
             canvas.create_text(x + 9, y - 8, anchor="w", text=key, fill=INK)
+            if reason:
+                canvas.create_text(x + 9, y + 10, anchor="w", text=reason, fill=ALERT)
             self.handles[("anchor", key, "")] = (x, y)
+
+    def _linked_node_point(self, link):
+        if link.glyph is not None:
+            source_glyph = self.project.glyphs.get(link.glyph)
+            if source_glyph is None or self.master_key.get() not in source_glyph.masters:
+                return None
+            draft = source_glyph.masters[self.master_key.get()]
+        else:
+            draft = self.draft
+        contour = next((ring for ring in draft.contours if ring.key == link.contour), None)
+        if contour is None:
+            return None
+        node = next((item for item in contour.nodes if item.key == link.node), None)
+        return None if node is None else node.point
+
+    def _link_state(self, link):
+        """Return (diamond colour, short failure caption) for an anchor binding."""
+        if link is None:
+            return "#bd782f", ""
+        if link.glyph is not None and link.glyph not in self.project.glyphs:
+            return ALERT, f"missing {link.glyph}"
+        if self._linked_node_point(link) is None:
+            origin = f"{link.glyph}/" if link.glyph else ""
+            return ALERT, f"missing {origin}{link.contour}/{link.node}"
+        return TEAL, ""
 
     @staticmethod
     def _draw_ring(canvas, ring, color, **style):
@@ -489,6 +624,16 @@ class Studio:
         kind, i, j = self.point
         try:
             if kind == "anchor":
+                link = self.draft.anchor_links.get(i)
+                if link is not None:
+                    source = self._linked_node_point(link)
+                    if source is None:
+                        origin = f"{link.glyph}/" if link.glyph else ""
+                        self.status.set(
+                            f"Cannot move linked anchor: source {origin}{link.contour}/{link.node} is missing.")
+                        return
+                    self.draft.anchor_links[i] = model.AnchorLink(
+                        link.contour, link.node, model.point(list(sub(to, source))), link.glyph)
                 self.draft.anchors[i] = model.point(list(to))
                 self.read_anchor()
             else:
@@ -498,10 +643,27 @@ class Studio:
                 value = to if field == "point" else sub(to, nodes[j].point)
                 nodes[j] = replace(nodes[j], **{field: model.point(list(value))})
                 self.draft.contours[i] = Contour(contour.key, tuple(nodes))
+                if kind == "node":
+                    self._follow_node_bindings(contour.key, nodes[j].key, nodes[j].point)
         except ValueError as error:
             self.status.set(str(error))
             return
         self.changed(f"Moved {kind}")
+
+    def _follow_node_bindings(self, contour_key, node_key, node_point):
+        """Move every anchor bound to this node, keeping each retained offset.
+
+        Covers links from other glyphs in the project, so accents attached
+        through a component keep tracking the base glyph's live outline point.
+        """
+        glyph_key = self.glyph_key.get()
+        for other in self.project.glyphs.values():
+            draft = other.masters[self.master_key.get()]
+            for anchor_name, link in draft.anchor_links.items():
+                if (link.glyph == glyph_key or (link.glyph is None and other.key == glyph_key)) \
+                        and link.contour == contour_key and link.node == node_key:
+                    draft.anchors[anchor_name] = model.point(
+                        list(add(node_point, link.offset)))
 
     def set_weight(self, value):
         self.weight.set(value)

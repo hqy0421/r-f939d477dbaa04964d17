@@ -1,12 +1,12 @@
 """Project schema and atomic JSON I/O."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from glyphsplice.outlines.curves import Contour, Node, Point
+from glyphsplice.outlines.curves import Contour, Node, Point, add
 
 COORD_LIMIT = 1_000_000
 SAMPLE = Path(__file__).resolve().parents[2] / "samples" / "relay-sans.json"
@@ -20,12 +20,29 @@ class Component:
     source: str
 
 
+@dataclass(frozen=True)
+class AnchorLink:
+    """A live binding from one anchor to a named node.
+
+    The anchor position is recomputed as the referenced node point plus ``offset``.
+    Node and contour keys are identities, so the binding survives a change of
+    contour start point instead of silently following a neighbour index. When
+    ``glyph`` is set, the node is looked up on that component source glyph's
+    matching master; otherwise it is a node on this glyph's own outlines.
+    """
+    contour: str
+    node: str
+    offset: Point
+    glyph: str | None = None
+
+
 @dataclass
 class Master:
     advance: float
     contours: list[Contour]
     anchors: dict[str, Point]
     components: list[Component]
+    anchor_links: dict[str, AnchorLink] = field(default_factory=dict)
 
 
 @dataclass
@@ -45,9 +62,23 @@ class Project:
     sample_text: str
 
     def to_data(self) -> dict:
+        glyphs = []
+        for glyph in self.glyphs.values():
+            entry = asdict(glyph)
+            for master in entry["masters"].values():
+                links = master.pop("anchor_links")
+                serial = []
+                for anchor, link in sorted(links.items()):
+                    row = {"anchor": anchor, "contour": link["contour"], "node": link["node"],
+                           "offset": list(link["offset"])}
+                    if link.get("glyph"):
+                        row["glyph"] = link["glyph"]
+                    serial.append(row)
+                master["anchor_links"] = serial
+            glyphs.append(entry)
         return {
             "format": 1, "name": self.name, "units": self.units, "masters": self.masters,
-            "glyphs": [asdict(glyph) for glyph in self.glyphs.values()],
+            "glyphs": glyphs,
             "kerning": [{"left": left, "right": right, "values": values}
                         for (left, right), values in self.kerning.items()],
             "sample_text": self.sample_text,
@@ -66,6 +97,37 @@ def point(value) -> Point:
     if not isinstance(value, list) or len(value) != 2:
         raise ValueError("A point needs exactly two coordinates.")
     return number(value[0]), number(value[1])
+
+
+def linked_anchor(project: "Project", draft: Master, anchor_name: str, label: str) -> Point:
+    """Resolve one anchor through its node binding, if it has one.
+
+    Raises ValueError naming the missing glyph, contour or node so callers can
+    report which source the broken anchor was waiting on.
+    """
+    link = draft.anchor_links.get(anchor_name)
+    if link is None:
+        return draft.anchors[anchor_name]
+    if link.glyph is None:
+        source_draft, source_key = draft, ""
+    else:
+        source_glyph = project.glyphs.get(link.glyph)
+        if source_glyph is None:
+            raise ValueError(
+                f"Anchor {anchor_name} is linked to missing glyph {link.glyph}.")
+        source_draft, source_key = source_glyph.masters[label], link.glyph
+    contour = next((ring for ring in source_draft.contours if ring.key == link.contour), None)
+    if contour is None:
+        where = f"{source_key}/" if source_key else ""
+        raise ValueError(
+            f"Anchor {anchor_name} is linked to missing contour {where}{link.contour}.")
+    node = next((item for item in contour.nodes if item.key == link.node), None)
+    if node is None:
+        where = f"{source_key}/" if source_key else ""
+        raise ValueError(
+            f"Anchor {anchor_name} is linked to missing node {link.node} "
+            f"on contour {where}{link.contour}.")
+    return add(node.point, link.offset)
 
 
 def name(value) -> str:
@@ -100,7 +162,17 @@ def read_master(raw: dict) -> Master:
     anchors = {name(k): point(v) for k, v in raw["anchors"].items()}
     components = list(unique(Component(*(name(c[k]) for k in ("key", "glyph", "target", "source")))
                              for c in raw["components"]))
-    return Master(advance, list(unique(contours)), anchors, components)
+    anchor_links = {}
+    for entry in raw.get("anchor_links", ()):
+        anchor_name = name(entry["anchor"])
+        if anchor_name not in anchors:
+            raise ValueError(f"Anchor link references unknown anchor {anchor_name}.")
+        if anchor_name in anchor_links:
+            raise ValueError(f"Duplicate anchor link: {anchor_name}")
+        anchor_links[anchor_name] = AnchorLink(name(entry["contour"]), name(entry["node"]),
+                                               point(entry["offset"]),
+                                               name(entry["glyph"]) if entry.get("glyph") else None)
+    return Master(advance, list(unique(contours)), anchors, components, anchor_links)
 
 
 def load(path: Path) -> Project:
@@ -142,6 +214,12 @@ def load(path: Path) -> Project:
                                            for label in master_names})
         if not glyphs:
             raise ValueError("The project needs at least one glyph.")
+        for key, glyph in glyphs.items():
+            for label, draft in glyph.masters.items():
+                for anchor_name, link in draft.anchor_links.items():
+                    if link.glyph is not None and link.glyph not in glyphs:
+                        raise ValueError(
+                            f"Anchor {anchor_name} on {key}/{label} links to unknown glyph {link.glyph}.")
         kerning = {}
         for entry in raw["kerning"]:
             pair = name(entry["left"]), name(entry["right"])

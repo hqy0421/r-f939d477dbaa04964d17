@@ -200,7 +200,18 @@
               0
             ]
           },
-          "components": []
+          "components": [],
+          "anchor_links": [
+            {
+              "anchor": "top",
+              "contour": "body",
+              "node": "p2",
+              "offset": [
+                64,
+                36
+              ]
+            }
+          ]
         },
         "Heavy": {
           "advance": 660,
@@ -391,7 +402,18 @@
               0
             ]
           },
-          "components": []
+          "components": [],
+          "anchor_links": [
+            {
+              "anchor": "top",
+              "contour": "body",
+              "node": "p2",
+              "offset": [
+                92,
+                36
+              ]
+            }
+          ]
         }
       }
     },
@@ -1927,7 +1949,7 @@
     },
     {
       "key": "Aacute",
-      "char": "Á",
+      "char": "\u00c1",
       "masters": {
         "Light": {
           "advance": 620,
@@ -1954,6 +1976,18 @@
               "glyph": "acute",
               "target": "top",
               "source": "origin"
+            }
+          ],
+          "anchor_links": [
+            {
+              "anchor": "top",
+              "contour": "body",
+              "node": "p2",
+              "offset": [
+                64,
+                36
+              ],
+              "glyph": "A"
             }
           ]
         },
@@ -1982,6 +2016,18 @@
               "glyph": "acute",
               "target": "top",
               "source": "origin"
+            }
+          ],
+          "anchor_links": [
+            {
+              "anchor": "top",
+              "contour": "body",
+              "node": "p2",
+              "offset": [
+                92,
+                36
+              ],
+              "glyph": "A"
             }
           ]
         }
@@ -1989,7 +2035,7 @@
     },
     {
       "key": "Acircumflex",
-      "char": "Â",
+      "char": "\u00c2",
       "masters": {
         "Light": {
           "advance": 620,
@@ -2016,6 +2062,18 @@
               "glyph": "circumflex",
               "target": "top",
               "source": "origin"
+            }
+          ],
+          "anchor_links": [
+            {
+              "anchor": "top",
+              "contour": "body",
+              "node": "p2",
+              "offset": [
+                64,
+                36
+              ],
+              "glyph": "A"
             }
           ]
         },
@@ -2044,6 +2102,18 @@
               "glyph": "circumflex",
               "target": "top",
               "source": "origin"
+            }
+          ],
+          "anchor_links": [
+            {
+              "anchor": "top",
+              "contour": "body",
+              "node": "p2",
+              "offset": [
+                92,
+                36
+              ],
+              "glyph": "A"
             }
           ]
         }
@@ -2515,5 +2585,5 @@
       ]
     }
   ],
-  "sample_text": "AVANT ÁVA\nTO Q Â ?"
+  "sample_text": "AVANT \u00c1VA\nTO Q \u00c2 ?"
 }

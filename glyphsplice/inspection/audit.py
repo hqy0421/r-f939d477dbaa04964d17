@@ -33,9 +33,41 @@ def correspondence(glyph: Glyph, masters: tuple[str, str]) -> list[Issue]:
 
     if first.anchors.keys() != last.anchors.keys():
         report("ANCHOR_SET", "", "Anchor names differ between masters.")
+    if first.anchor_links.keys() != last.anchor_links.keys():
+        report("ANCHOR_LINK_SET", "", "Anchor node bindings differ between masters.")
+    else:
+        for anchor_name, link in first.anchor_links.items():
+            other = last.anchor_links[anchor_name]
+            # Offsets legitimately differ per master; the referenced source must not.
+            if (link.contour, link.node, link.glyph) != (other.contour, other.node, other.glyph):
+                report("ANCHOR_LINK_SET", anchor_name,
+                       f"Anchor {anchor_name} follows different nodes between masters.")
     if first.components != last.components:
         report("COMPONENT_ORDER", "", "Components, order or attachment references differ.")
     return issues
+
+
+def _anchor_link_issues(project, glyph, draft, label, report):
+    for anchor_name, link in draft.anchor_links.items():
+        if link.glyph is not None:
+            source_glyph = project.glyphs.get(link.glyph)
+            if source_glyph is None:
+                report("ANCHOR_LINK", anchor_name,
+                       f"Anchor {anchor_name} is linked to missing glyph {link.glyph}.")
+                continue
+            source_draft = source_glyph.masters[label]
+            where = f"{link.glyph}/"
+        else:
+            source_draft, where = draft, ""
+        contour = next((ring for ring in source_draft.contours if ring.key == link.contour), None)
+        if contour is None:
+            report("ANCHOR_LINK", anchor_name,
+                   f"Anchor {anchor_name} is linked to missing contour {where}{link.contour}.")
+            continue
+        if not any(node.key == link.node for node in contour.nodes):
+            report("ANCHOR_LINK", anchor_name,
+                   f"Anchor {anchor_name} is linked to missing node {link.node} "
+                   f"on contour {where}{link.contour}.")
 
 
 def local_issues(project: Project, glyph: Glyph, label: str) -> list[Issue]:
@@ -48,6 +80,7 @@ def local_issues(project: Project, glyph: Glyph, label: str) -> list[Issue]:
     for contour in draft.contours:
         if abs(contour.signed_area()) < 1e-6:
             report("ZERO_AREA", contour.key, "Contour has near-zero signed area.")
+    _anchor_link_issues(project, glyph, draft, label, report)
     for component in draft.components:
         target = project.glyphs.get(component.glyph)
         if component.target not in draft.anchors:

@@ -5,7 +5,7 @@ from math import isfinite
 
 from glyphsplice.inspection import audit
 from glyphsplice.outlines.curves import Contour, Point, blend, mix, sub
-from glyphsplice.design.project import Project
+from glyphsplice.design.project import Project, linked_anchor
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,13 @@ class Instance:
             issues = audit.local_issues(self.project, glyph, label)
             if issues:
                 raise Unavailable(issues[0].detail)
-            return tuple(draft.contours), dict(draft.anchors), draft.components
+            anchors = {}
+            for anchor_name in draft.anchors:
+                try:
+                    anchors[anchor_name] = linked_anchor(self.project, draft, anchor_name, label)
+                except ValueError as error:
+                    raise Unavailable(str(error)) from error
+            return tuple(draft.contours), anchors, draft.components
 
         issues = audit.correspondence(glyph, self.project.masters)
         for label in (light, bold):
@@ -56,7 +62,16 @@ class Instance:
             raise Unavailable(issues[0].detail)
         a, b = glyph.masters[light], glyph.masters[bold]
         contours = tuple(x.interpolate(y, self.weight) for x, y in zip(a.contours, b.contours))
-        anchors = {name: mix(point, b.anchors[name], self.weight) for name, point in a.anchors.items()}
+        anchors = {}
+        for anchor_name in a.anchors:
+            try:
+                # Each master follows its own named node; the live point is blended
+                # from the two resolved positions plus the retained offset.
+                first_point = linked_anchor(self.project, a, anchor_name, light)
+                last_point = linked_anchor(self.project, b, anchor_name, bold)
+            except ValueError as error:
+                raise Unavailable(str(error)) from error
+            anchors[anchor_name] = mix(first_point, last_point, self.weight)
         return contours, anchors, a.components
 
     def resolve(self, key: str) -> InstanceGlyph:
